@@ -1,0 +1,6 @@
+route_id,legs,distance_km,mode,hubs
+R33,2,128,van,H01>H12
+R41,3,156,van,H03>H12>H02
+R55,2,96,van,H02>H01
+R60,2,142,van,H19>H12
+R71,3,170,van,H01>H03>H19

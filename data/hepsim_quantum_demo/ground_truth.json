@@ -1,0 +1,10 @@
+{
+  "root_fault": "crosstalk_q2_q5",
+  "impact_ring": [
+    "q1",
+    "q3",
+    "q4",
+    "q6"
+  ],
+  "explanation": "Correlated errors spike when circuits include CX(2,5), propagating to neighbors via coupling map."
+}

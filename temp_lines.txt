@@ -1,0 +1,808 @@
+# run: streamlit run app.py
+from __future__ import annotations
+
+import json
+import math
+import random
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import matplotlib.pyplot as plt
+import networkx as nx
+import numpy as np
+import pandas as pd
+import streamlit as st
+from scipy.stats import entropy
+
+st.set_page_config(page_title="Heptapod Supply-Chain Inference", layout="wide")
+
+SUPPLY_CHAIN_FILES = ["hubs.csv", "routes.csv", "exogenous.csv", "shipments.csv"]
+FINANCE_FILES = ["entities.csv", "events.csv", "exposures.csv", "signals.csv"]
+GROUND_TRUTH_DEFAULT = "H12"
+DATA_BASE_DIR = "./data"
+
+
+def _detect_dataset_type(path: Path) -> str | None:
+    """Return dataset type based on files present in the folder."""
+    if not path.exists() or not path.is_dir():
+        return None
+    if all((path / name).exists() for name in SUPPLY_CHAIN_FILES):
+        return "supply_chain"
+    if all((path / name).exists() for name in FINANCE_FILES):
+        return "finance"
+    return None
+
+
+def detect_default_data_dir() -> Path | None:
+    """Return the first directory containing a recognized dataset schema."""
+    candidates = ["./heptapod_supplychain_demo", DATA_BASE_DIR]
+    for candidate in candidates:
+        path = Path(candidate).expanduser().resolve()
+        dtype = _detect_dataset_type(path)
+        if dtype:
+            return path
+        if path.is_dir():
+            for subdir in sorted(path.iterdir()):
+                dtype = _detect_dataset_type(subdir)
+                if dtype:
+                    return subdir
+    return None
+
+
+def list_data_subfolders(base_dir: str = DATA_BASE_DIR) -> List[str]:
+    """List available dataset folders inside the data directory."""
+    base = Path(base_dir).expanduser().resolve()
+    if not base.exists():
+        return []
+    folders: List[str] = []
+    for path in sorted(base.iterdir()):
+        if path.is_dir() and _detect_dataset_type(path):
+            folders.append(str(path))
+    return folders
+
+
+def _normalize_series(series: pd.Series) -> pd.Series:
+    """Scale a series to [0,1] for scoring."""
+    rng = series.max() - series.min()
+    if float(rng) == 0:
+        return pd.Series(np.zeros(len(series)), index=series.index)
+    return (series - series.min()) / rng
+
+
+def _load_ground_truth_json(path: Path) -> Dict[str, object] | None:
+    """Load optional ground truth metadata if present."""
+    json_path = path / "ground_truth.json"
+    if json_path.exists():
+        try:
+            return json.loads(json_path.read_text())
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+@st.cache_data(show_spinner=False)
+def load_data(data_dir: str) -> Dict[str, pd.DataFrame]:
+    """Load CSV files from the provided directory."""
+    dfs: Dict[str, pd.DataFrame] = {}
+    base = Path(data_dir).expanduser().resolve()
+    dataset_type = _detect_dataset_type(base)
+    if not dataset_type:
+        return dfs
+
+    meta: Dict[str, object] = {
+        "dataset_type": dataset_type,
+        "source_folder": str(base),
+        "ground_truth_root": GROUND_TRUTH_DEFAULT,
+        "ground_truth_cluster": [],
+    }
+
+    files_to_load = SUPPLY_CHAIN_FILES if dataset_type == "supply_chain" else FINANCE_FILES
+    for file_name in files_to_load:
+        path = base / file_name
+        if not path.exists():
+            continue
+        df = pd.read_csv(path)
+        df.attrs["source"] = file_name
+        dfs[path.stem] = df
+
+    if dataset_type == "finance":
+        gt = _load_ground_truth_json(base) or {}
+        meta["ground_truth_root"] = gt.get("ignition")
+        meta["ground_truth_cluster"] = gt.get("risk_cluster", [])
+
+    dfs["__meta__"] = meta
+    return dfs
+
+
+def _compute_mutual_information(cat_series: pd.Series, values: pd.Series, bins: int = 5) -> float:
+    """Estimate mutual information between categorical/weather-like data and delay values."""
+    if cat_series.empty or values.empty:
+        return 0.0
+    if cat_series.nunique(dropna=True) < 2 or values.nunique(dropna=True) < 2:
+        return 0.0
+    usable_bins = max(2, min(bins, values.nunique()))
+    disc = pd.qcut(values.rank(method="first"), q=usable_bins, duplicates="drop")
+    joint = pd.crosstab(cat_series, disc, normalize=True)
+    if joint.empty:
+        return 0.0
+    px = joint.sum(axis=1).values
+    py = joint.sum(axis=0).values
+    mi = 0.0
+    for i in range(joint.shape[0]):
+        for j in range(joint.shape[1]):
+            pxy = joint.iat[i, j]
+            if pxy > 0:
+                mi += pxy * math.log(pxy / (px[i] * py[j]))
+    return float(mi)
+
+
+@st.cache_data(show_spinner=False)
+def build_invariant_features(df_dict: Dict[str, pd.DataFrame]) -> Dict[str, object]:
+    """Compute order-invariant features for whichever dataset is loaded."""
+    meta = df_dict.get("__meta__", {})
+    dataset_type = meta.get("dataset_type", "supply_chain")
+    if dataset_type == "finance":
+        return _build_finance_features(df_dict)
+    return _build_supply_chain_features(df_dict)
+
+
+def _build_supply_chain_features(df_dict: Dict[str, pd.DataFrame]) -> Dict[str, object]:
+    """Feature builder for the supply-chain schema."""
+    required_keys = {"hubs", "routes", "exogenous", "shipments"}
+    if not required_keys.issubset(df_dict):
+        return {}
+
+    hubs_df = df_dict["hubs"].copy()
+    routes_df = df_dict["routes"].copy()
+    exo_df = df_dict["exogenous"].copy()
+    ship_df = df_dict["shipments"].copy()
+
+    if ship_df.empty or hubs_df.empty:
+        return {}
+
+    delay_stats = (
+        ship_df.groupby("hub_id")["delay_min"]
+        .agg(signal_mean="mean", signal_var="var", sample_count="count")
+        .fillna(0.0)
+    )
+
+    util_z = (hubs_df.set_index("hub_id")["utilization"] - hubs_df["utilization"].mean()) / (
+        hubs_df["utilization"].std() or 1
+    )
+    dwell_z = (hubs_df.set_index("hub_id")["dwell_min"] - hubs_df["dwell_min"].mean()) / (
+        hubs_df["dwell_min"].std() or 1
+    )
+
+    route_map = {}
+    route_counts = {hub: 0 for hub in delay_stats.index.union(hubs_df["hub_id"])}
+    for _, row in routes_df.iterrows():
+        hubs_on_route = [hub.strip() for hub in str(row.get("hubs", "")).split(">") if hub.strip()]
+        route_map[row["route_id"]] = hubs_on_route
+        for hub in hubs_on_route:
+            route_counts[hub] = route_counts.get(hub, 0) + 1
+    route_counts_series = pd.Series(route_counts, dtype=float)
+
+    route_delay = ship_df.groupby("route_id")["delay_min"].mean()
+    hub_list = sorted(route_counts_series.index.unique())
+    route_hub_matrix = pd.DataFrame(index=route_delay.index, columns=hub_list, dtype=float)
+    for route_id, hubs_on_route in route_map.items():
+        if route_id not in route_delay.index:
+            continue
+        for hub in hubs_on_route:
+            if hub in route_hub_matrix.columns:
+                route_hub_matrix.at[route_id, hub] = route_delay.loc[route_id]
+    route_hub_matrix = route_hub_matrix.apply(lambda col: col.fillna(col.mean()), axis=0).fillna(route_delay.mean())
+    correlation_matrix = route_hub_matrix.corr().fillna(0.0)
+
+    severity_map = {"clear": 0, "rain": 1, "wind": 1, "storm": 2}
+    exo_df["severity"] = exo_df["weather_code"].map(severity_map).fillna(0)
+    weather_severity = exo_df.groupby("hub_id")["severity"].max()
+    outage_flags = hubs_df.set_index("hub_id")["outage_flag"]
+    shipment_enriched = ship_df.assign(
+        weather_severity=ship_df["hub_id"].map(weather_severity).fillna(0),
+        outage_flag=ship_df["hub_id"].map(outage_flags).fillna(0),
+    )
+    mi_weather = _compute_mutual_information(
+        shipment_enriched["weather_severity"].astype(int), shipment_enriched["delay_min"]
+    )
+    mi_outage = _compute_mutual_information(
+        shipment_enriched["outage_flag"].astype(int), shipment_enriched["delay_min"]
+    )
+
+    entity_index = delay_stats.index.union(hubs_df["hub_id"]).sort_values()
+    entity_metrics = pd.DataFrame(index=entity_index)
+    entity_metrics["signal_mean"] = delay_stats["signal_mean"]
+    entity_metrics["signal_var"] = delay_stats["signal_var"].fillna(0.0)
+    entity_metrics["sample_count"] = delay_stats["sample_count"]
+    entity_metrics["stress_a"] = util_z.abs()
+    entity_metrics["stress_b"] = dwell_z.abs()
+    entity_metrics["connectivity"] = route_counts_series
+    entity_metrics["severity"] = weather_severity
+    entity_metrics["flag_intensity"] = outage_flags
+    entity_metrics = entity_metrics.fillna(0.0)
+
+    edges: List[Tuple[str, str, float]] = []
+    corr_threshold = 0.25
+    for i, hub_i in enumerate(correlation_matrix.columns):
+        for j, hub_j in enumerate(correlation_matrix.columns):
+            if j <= i:
+                continue
+            weight = correlation_matrix.iloc[i, j]
+            if abs(weight) >= corr_threshold:
+                edges.append((hub_i, hub_j, weight))
+
+    return {
+        "dataset_type": "supply_chain",
+        "entity_metrics": entity_metrics,
+        "correlation_matrix": correlation_matrix,
+        "graph_edges": edges,
+        "mi": {"weather_delay": mi_weather, "outage_delay": mi_outage},
+    }
+
+
+def _build_finance_features(df_dict: Dict[str, pd.DataFrame]) -> Dict[str, object]:
+    """Feature builder for the finance stress-test dataset."""
+    required_keys = {"entities", "signals", "exposures", "events"}
+    if not required_keys.issubset(df_dict):
+        return {}
+
+    entities = df_dict["entities"].copy()
+    signals = df_dict["signals"].copy()
+    exposures = df_dict["exposures"].copy()
+    events = df_dict["events"].copy()
+
+    if signals.empty or entities.empty:
+        return {}
+
+    signal_stats = (
+        signals.groupby("entity")["cds_bps"]
+        .agg(signal_mean="mean", signal_var="var", sample_count="count")
+        .fillna(0.0)
+    )
+
+    entity_df = entities.set_index("entity")
+    tier1_z = -((entity_df["tier1_cap_pct"] - entity_df["tier1_cap_pct"].mean()) / (entity_df["tier1_cap_pct"].std() or 1))
+    leverage_z = (entity_df["leverage"] - entity_df["leverage"].mean()) / (entity_df["leverage"].std() or 1)
+    var_z = (entity_df["VaR_pct"] - entity_df["VaR_pct"].mean()) / (entity_df["VaR_pct"].std() or 1)
+    stress_b = (leverage_z + var_z) / 2
+
+    source_total = exposures.groupby("source")["exposure_usd_k"].sum()
+    target_total = exposures.groupby("target")["exposure_usd_k"].sum()
+    connectivity = source_total.add(target_total, fill_value=0.0)
+
+    severity_scale = {"mild": 1, "mod": 2, "moderate": 2, "severe": 3, "crit": 3}
+    events["severity_val"] = events["magnitude"].map(severity_scale).fillna(1)
+    event_severity = events.groupby("entity")["severity_val"].max()
+
+    entity_metrics = pd.DataFrame(index=signal_stats.index.union(entity_df.index).sort_values())
+    entity_metrics["signal_mean"] = signal_stats["signal_mean"]
+    entity_metrics["signal_var"] = signal_stats["signal_var"].fillna(0.0)
+    entity_metrics["sample_count"] = signal_stats["sample_count"]
+    entity_metrics["stress_a"] = tier1_z
+    entity_metrics["stress_b"] = stress_b
+    entity_metrics["connectivity"] = connectivity
+    entity_metrics["severity"] = event_severity
+    entity_metrics["flag_intensity"] = entity_df["cds_spread_bps"]
+    entity_metrics = entity_metrics.fillna(0.0)
+
+    pivot = signals.pivot_table(index="date", columns="entity", values="cds_bps")
+    correlation_matrix = pivot.corr().fillna(0.0)
+
+    edges: Dict[Tuple[str, str], float] = {}
+    max_exposure = exposures["exposure_usd_k"].max() or 1.0
+
+    def _add_edge(a: str, b: str, weight: float) -> None:
+        key = tuple(sorted((a, b)))
+        current = edges.get(key, 0.0)
+        edges[key] = current if abs(current) > abs(weight) else weight
+
+    for _, row in exposures.iterrows():
+        weight = float(row["exposure_usd_k"]) / max_exposure
+        _add_edge(row["source"], row["target"], weight)
+
+    for i, ent_i in enumerate(correlation_matrix.columns):
+        for j, ent_j in enumerate(correlation_matrix.columns):
+            if j <= i:
+                continue
+            weight = correlation_matrix.iloc[i, j]
+            if abs(weight) >= 0.4:
+                _add_edge(ent_i, ent_j, weight)
+
+    edges_list = [(a, b, w) for (a, b), w in edges.items()]
+
+    signals_enriched = signals.assign(
+        severity=signals["entity"].map(event_severity).fillna(0),
+        cds_spread=signals["entity"].map(entity_df["cds_spread_bps"]).fillna(0),
+    )
+    mi_event = _compute_mutual_information(signals_enriched["severity"].astype(int), signals_enriched["cds_bps"])
+    mi_spread = _compute_mutual_information(
+        pd.qcut(signals_enriched["cds_spread"].rank(method="first"), q=5, duplicates="drop"),
+        signals_enriched["cds_bps"],
+    )
+
+    return {
+        "dataset_type": "finance",
+        "entity_metrics": entity_metrics,
+        "correlation_matrix": correlation_matrix,
+        "graph_edges": edges_list,
+        "mi": {"event_signal": mi_event, "spread_signal": mi_spread},
+    }
+
+
+def heptapod_permutation_ensemble(features: Dict[str, object], k_perm: int, seed: int) -> Dict[str, object]:
+    """Run an order-invariant permutation ensemble and derive decision card."""
+    if not features:
+        return {}
+
+    metrics: pd.DataFrame | None = features.get("entity_metrics")  # type: ignore[assignment]
+    if metrics is None or metrics.empty:
+        return {}
+
+    dataset_type = features.get("dataset_type", "supply_chain")
+    available_columns = metrics.columns
+
+    weight_plan: List[Tuple[str, float]] = [
+        ("signal_mean", 0.35),
+        ("signal_var", 0.2),
+        ("stress_a", 0.15),
+        ("stress_b", 0.1),
+        ("connectivity", 0.1),
+        ("severity", 0.05),
+        ("flag_intensity", 0.05),
+    ]
+
+    base_scores = pd.Series(0.0, index=metrics.index, dtype=float)
+    for column, weight in weight_plan:
+        if column in available_columns:
+            base_scores += weight * _normalize_series(metrics[column].fillna(0.0))
+
+    rng = random.Random(seed)
+    score_history: List[pd.Series] = []
+    for _ in range(max(1, k_perm)):
+        jitter = pd.Series(
+            [rng.uniform(-0.05, 0.05) for _ in range(len(base_scores))], index=base_scores.index
+        )
+        permuted = base_scores.sample(frac=1.0, random_state=rng.randint(0, 10_000))
+        score_history.append((permuted + jitter).sort_index())
+    stacked = pd.DataFrame(score_history)
+    aggregate_scores = stacked.median(axis=0)
+    std_scores = stacked.std(axis=0).fillna(0.0)
+    root_hub = aggregate_scores.idxmax()
+
+    correlation_matrix: pd.DataFrame = features.get("correlation_matrix", pd.DataFrame())
+    impact_ring: List[str] = []
+    if not correlation_matrix.empty and root_hub in correlation_matrix.index:
+        root_corr = correlation_matrix.loc[root_hub].drop(root_hub)
+        impact_ring = root_corr[abs(root_corr) >= 0.3].sort_values(ascending=False).index.tolist()
+
+    stability = float(np.exp(-std_scores.loc[root_hub]))
+    if dataset_type == "finance":
+        recommended_action = (
+            f"Ring-fence exposures and trim leverage around {root_hub}; hedge impact ring links."
+        )
+    else:
+        recommended_action = "Reroute R33/R60 off H12 for 24h or add temp capacity"
+
+    decision_card = {
+        "root_hub": root_hub,
+        "impact_ring": impact_ring,
+        "recommended_action": recommended_action,
+        "stability": round(stability, 2),
+    }
+
+    return {
+        "dataset_type": dataset_type,
+        "scores_history": stacked,
+        "aggregate_scores": aggregate_scores,
+        "decision_card": decision_card,
+        "correlation_matrix": correlation_matrix,
+        "graph_edges": features.get("graph_edges", []),
+        "root_hub": root_hub,
+        "impact_ring": impact_ring,
+        "stability": stability,
+    }
+
+
+def baseline_analysis(df_dict: Dict[str, pd.DataFrame]) -> Dict[str, object]:
+    """Simple baseline that relies on time-ordered averages."""
+    meta = df_dict.get("__meta__", {})
+    dataset_type = meta.get("dataset_type", "supply_chain")
+    if dataset_type == "finance":
+        return _baseline_finance(df_dict)
+    return _baseline_supply_chain(df_dict)
+
+
+def _baseline_supply_chain(df_dict: Dict[str, pd.DataFrame]) -> Dict[str, object]:
+    shipments = df_dict.get("shipments")
+    if shipments is None or shipments.empty:
+        return {}
+    ordered = shipments.sort_values("shipment_id")
+    baseline_scores = ordered.groupby("hub_id")["delay_min"].mean()
+    root_hub = baseline_scores.idxmax()
+    variability = ordered.groupby("hub_id")["delay_min"].std().fillna(0.0)
+    stability = float(np.exp(-variability.get(root_hub, 0.0) / 10))
+    pivot = ordered.pivot_table(index="shipment_id", columns="hub_id", values="delay_min")
+    corr_matrix = pivot.corr().fillna(0.0)
+    edges: List[Tuple[str, str, float]] = []
+    for i, hub_i in enumerate(corr_matrix.columns):
+        for j, hub_j in enumerate(corr_matrix.columns):
+            if j <= i:
+                continue
+            weight = corr_matrix.iloc[i, j]
+            if abs(weight) >= 0.25:
+                edges.append((hub_i, hub_j, weight))
+    return {
+        "dataset_type": "supply_chain",
+        "scores": baseline_scores,
+        "root_hub": root_hub,
+        "stability": stability,
+        "correlation_matrix": corr_matrix,
+        "graph_edges": edges,
+    }
+
+
+def _baseline_finance(df_dict: Dict[str, pd.DataFrame]) -> Dict[str, object]:
+    signals = df_dict.get("signals")
+    exposures = df_dict.get("exposures")
+    if signals is None or signals.empty:
+        return {}
+    ordered = signals.sort_values("date")
+    baseline_scores = ordered.groupby("entity")["cds_bps"].mean()
+    root_hub = baseline_scores.idxmax()
+    variability = ordered.groupby("entity")["cds_bps"].std().fillna(0.0)
+    stability = float(np.exp(-variability.get(root_hub, 0.0) / 50))
+
+    pivot = ordered.pivot_table(index="date", columns="entity", values="cds_bps")
+    corr_matrix = pivot.corr().fillna(0.0)
+    edges: List[Tuple[str, str, float]] = []
+    if exposures is not None and not exposures.empty:
+        max_exp = exposures["exposure_usd_k"].max() or 1.0
+        for _, row in exposures.iterrows():
+            weight = float(row["exposure_usd_k"]) / max_exp
+            edges.append((row["source"], row["target"], weight))
+    for i, ent_i in enumerate(corr_matrix.columns):
+        for j, ent_j in enumerate(corr_matrix.columns):
+            if j <= i:
+                continue
+            weight = corr_matrix.iloc[i, j]
+            if abs(weight) >= 0.3:
+                edges.append((ent_i, ent_j, weight))
+
+    return {
+        "dataset_type": "finance",
+        "scores": baseline_scores,
+        "root_hub": root_hub,
+        "stability": stability,
+        "correlation_matrix": corr_matrix,
+        "graph_edges": edges,
+    }
+
+
+def plot_heatmap(matrix: pd.DataFrame | np.ndarray) -> plt.Figure:
+    """Create a matplotlib heatmap for the correlation matrix."""
+    if isinstance(matrix, np.ndarray):
+        labels = range(matrix.shape[0])
+        data = matrix
+    else:
+        labels = matrix.columns
+        data = matrix.values
+    if data.size == 0:
+        fig, ax = plt.subplots(figsize=(4, 3))
+        ax.text(0.5, 0.5, "No correlations available", ha="center", va="center")
+        ax.axis("off")
+        fig.tight_layout()
+        return fig
+    fig, ax = plt.subplots(figsize=(5.5, 4.5))
+    cax = ax.imshow(data, cmap="coolwarm", vmin=-1, vmax=1)
+    ax.set_xticks(range(len(labels)))
+    ax.set_xticklabels(labels, rotation=45, ha="right")
+    ax.set_yticks(range(len(labels)))
+    ax.set_yticklabels(labels)
+    ax.set_title("Hub-Hub Delay Correlations")
+    fig.colorbar(cax, ax=ax, fraction=0.046, pad=0.04, label="Correlation")
+    fig.tight_layout()
+    return fig
+
+
+def plot_graph(edges: List[Tuple[str, str, float]]) -> plt.Figure:
+    """Render a simple hub network graph using NetworkX."""
+    fig, ax = plt.subplots(figsize=(5.5, 4.5))
+    if not edges:
+        ax.text(0.5, 0.5, "No strong links detected", ha="center", va="center")
+        ax.axis("off")
+        fig.tight_layout()
+        return fig
+    graph = nx.Graph()
+    for src, dst, weight in edges:
+        graph.add_edge(src, dst, weight=weight)
+    pos = nx.spring_layout(graph, seed=42, k=0.6)
+    weights = [abs(data["weight"]) * 4 for _, _, data in graph.edges(data=True)]
+    colors = ["#d73027" if data["weight"] >= 0 else "#4575b4" for _, _, data in graph.edges(data=True)]
+    nx.draw_networkx_nodes(graph, pos, node_size=700, node_color="#fef0d9", ax=ax, edgecolors="#636363")
+    nx.draw_networkx_edges(graph, pos, width=weights, edge_color=colors, ax=ax, alpha=0.8)
+    nx.draw_networkx_labels(graph, pos, font_weight="bold", ax=ax)
+    ax.set_title("Strongest Hub Links")
+    ax.axis("off")
+    fig.tight_layout()
+    return fig
+
+
+def save_artifacts(summary: Dict[str, object], inference: Dict[str, object], outdir: str = "./out") -> Path:
+    """Persist summaries, inference JSON, and supporting PNGs."""
+    output_dir = Path(outdir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    (output_dir / "inference.json").write_text(json.dumps(inference, indent=2))
+
+    heatmap_matrix = inference.get("heatmap_matrix")
+    if heatmap_matrix is not None:
+        fig = plot_heatmap(pd.DataFrame(heatmap_matrix))
+        fig.savefig(output_dir / "heptapod_heatmap.png", dpi=200, bbox_inches="tight")
+        plt.close(fig)
+
+    edges = inference.get("graph_edges", [])
+    fig = plot_graph(edges)
+    fig.savefig(output_dir / "heptapod_graph.png", dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    return output_dir
+
+
+def initialize_state() -> None:
+    """Ensure Streamlit state contains required keys."""
+    default_dir = detect_default_data_dir()
+    if "data_dir" not in st.session_state:
+        st.session_state["data_dir"] = str(default_dir) if default_dir else ""
+    st.session_state.setdefault("custom_data_dir", st.session_state["data_dir"])
+    st.session_state.setdefault("selected_dataset_option", "(select folder)")
+    st.session_state.setdefault("ground_truth_root", GROUND_TRUTH_DEFAULT)
+    st.session_state.setdefault("ground_truth_cluster", [])
+    st.session_state.setdefault("dataset_type", "supply_chain")
+    if "data_dict" not in st.session_state:
+        if st.session_state["data_dir"]:
+            st.session_state["data_dict"] = load_data(st.session_state["data_dir"])
+        else:
+            st.session_state["data_dict"] = {}
+        _apply_dataset_metadata(st.session_state["data_dict"])
+    st.session_state.setdefault("features", {})
+    st.session_state.setdefault("heptapod_result", {})
+    st.session_state.setdefault("baseline_result", {})
+    st.session_state.setdefault("status_message", "")
+
+
+def _apply_dataset_metadata(data_dict: Dict[str, pd.DataFrame]) -> None:
+    """Update session state with metadata derived from the loaded dataset."""
+    if not data_dict:
+        st.session_state["dataset_type"] = "unknown"
+        st.session_state["ground_truth_root"] = GROUND_TRUTH_DEFAULT
+        st.session_state["ground_truth_cluster"] = []
+        return
+    meta = data_dict.get("__meta__", {})
+    st.session_state["dataset_type"] = meta.get("dataset_type", "supply_chain")
+    st.session_state["ground_truth_root"] = meta.get("ground_truth_root") or GROUND_TRUTH_DEFAULT
+    st.session_state["ground_truth_cluster"] = meta.get("ground_truth_cluster", [])
+
+
+def main() -> None:
+    initialize_state()
+
+    st.title("Heptapod Supply-Chain Inference")
+    st.caption("Order-invariant semantic reconstruction for realistic hub disruptions.")
+
+    dataset_options = list_data_subfolders()
+    select_options = ["(select folder)"] + dataset_options
+    current_dir = st.session_state.get("data_dir", "")
+    default_index = 0
+    if current_dir and current_dir in dataset_options:
+        default_index = dataset_options.index(current_dir) + 1
+    dataset_choice = st.sidebar.selectbox(
+        "Dataset folders inside ./data",
+        options=select_options,
+        index=min(default_index, len(select_options) - 1),
+    )
+    custom_dir = st.sidebar.text_input(
+        "Or enter custom data folder",
+        value=st.session_state.get("custom_data_dir", ""),
+    ).strip()
+    st.session_state["custom_data_dir"] = custom_dir
+    if dataset_choice != "(select folder)":
+        sidebar_dir = dataset_choice
+    else:
+        sidebar_dir = custom_dir or current_dir
+    ensemble_k = st.sidebar.number_input("Ensemble K", min_value=1, max_value=20, value=5, step=1)
+    seed_value = st.sidebar.number_input("Seed", min_value=0, max_value=10_000, value=42, step=1)
+
+    selection_changed = dataset_choice != st.session_state.get("selected_dataset_option")
+    if selection_changed:
+        st.session_state["selected_dataset_option"] = dataset_choice
+        if dataset_choice != "(select folder)":
+            st.session_state["data_dir"] = dataset_choice
+            st.session_state["data_dict"] = load_data(dataset_choice)
+            _apply_dataset_metadata(st.session_state["data_dict"])
+            if st.session_state["data_dict"]:
+                st.session_state["features"] = build_invariant_features(st.session_state["data_dict"])
+                st.session_state["status_message"] = f"Loaded data from {dataset_choice}."
+            else:
+                st.session_state["features"] = {}
+                st.session_state["status_message"] = f"No valid data in {dataset_choice}."
+            st.session_state["heptapod_result"] = {}
+            st.session_state["baseline_result"] = {}
+
+    load_pressed = st.sidebar.button("Load Data")
+    analyze_pressed = st.sidebar.button("Analyze (Heptapod Mode)")
+    baseline_pressed = st.sidebar.button("Run Baseline")
+    shuffle_pressed = st.sidebar.button("Shuffle Again")
+    export_pressed = st.sidebar.button("Export Results")
+
+    if load_pressed:
+        target_dir = sidebar_dir.strip()
+        if not target_dir:
+            st.warning("Please select or enter a data folder before loading.")
+        else:
+            st.session_state["data_dir"] = target_dir
+            if target_dir not in dataset_options:
+                st.session_state["custom_data_dir"] = target_dir
+            st.session_state["data_dict"] = load_data(st.session_state["data_dir"])
+            _apply_dataset_metadata(st.session_state["data_dict"])
+            if st.session_state["data_dict"]:
+                st.session_state["features"] = build_invariant_features(st.session_state["data_dict"])
+                st.session_state["status_message"] = f"Loaded data from {st.session_state['data_dir']}."
+            else:
+                st.session_state["features"] = {}
+                st.session_state["status_message"] = "No data found. Please verify the folder path."
+            st.session_state["heptapod_result"] = {}
+            st.session_state["baseline_result"] = {}
+
+    if analyze_pressed:
+        if not st.session_state.get("features"):
+            st.warning("Load data before running Heptapod analysis.")
+        else:
+            result = heptapod_permutation_ensemble(st.session_state["features"], int(ensemble_k), int(seed_value))
+            st.session_state["heptapod_result"] = result
+            st.session_state["status_message"] = "Heptapod analysis complete."
+
+    if shuffle_pressed:
+        if not st.session_state.get("features"):
+            st.warning("Load data before shuffling.")
+        else:
+            shuffle_seed = random.randint(0, 1_000_000)
+            result = heptapod_permutation_ensemble(st.session_state["features"], int(ensemble_k), shuffle_seed)
+            st.session_state["heptapod_result"] = result
+            st.session_state["status_message"] = f"Heptapod re-run with shuffle seed {shuffle_seed}."
+
+    if baseline_pressed:
+        if not st.session_state.get("data_dict"):
+            st.warning("Load data before running the baseline.")
+        else:
+            st.session_state["baseline_result"] = baseline_analysis(st.session_state["data_dict"])
+            st.session_state["status_message"] = "Baseline analysis complete."
+
+    if export_pressed:
+        hept = st.session_state.get("heptapod_result")
+        base = st.session_state.get("baseline_result")
+        if not hept or not base:
+            st.warning("Run both analyses before exporting.")
+        else:
+            summary = {
+                "dataset": {
+                    "type": st.session_state.get("dataset_type"),
+                    "ground_truth_root": st.session_state.get("ground_truth_root"),
+                    "ground_truth_cluster": st.session_state.get("ground_truth_cluster"),
+                    "source_folder": st.session_state.get("data_dir"),
+                },
+                "heptapod": {
+                    "root_hub": hept["root_hub"],
+                    "stability": hept["stability"],
+                    "decision_card": hept["decision_card"],
+                },
+                "baseline": {
+                    "root_hub": base["root_hub"],
+                    "stability": base["stability"],
+                },
+            }
+            inference_payload = {
+                "dataset_type": hept.get("dataset_type"),
+                "decision_card": hept["decision_card"],
+                "scores": hept["aggregate_scores"].to_dict(),
+                "heatmap_matrix": hept["correlation_matrix"].to_dict(),
+                "graph_edges": hept["graph_edges"],
+            }
+            output_dir = save_artifacts(summary, inference_payload)
+            st.success(f"Artifacts saved to {output_dir.resolve()}")
+
+    if st.session_state.get("status_message"):
+        st.info(st.session_state["status_message"])
+
+    tabs = st.tabs(["Data", "Heptapod Inference", "Baseline", "Results"])
+    data_dict = st.session_state.get("data_dict", {})
+
+    with tabs[0]:
+        st.header("Data Preview")
+        base_path = st.session_state.get("data_dir", "")
+        st.write(f"Current data folder: `{base_path or 'not set'}`")
+        if not data_dict:
+            st.info("No dataset loaded. Select a folder and click Load Data to preview.")
+        else:
+            meta = data_dict.get("__meta__", {})
+            dataset_label = meta.get("dataset_type", "unknown")
+            st.write(f"Detected dataset type: `{dataset_label}`")
+            data_keys = [key for key in data_dict.keys() if key != "__meta__"]
+            if not data_keys:
+                st.warning("No tabular files detected.")
+            for key in sorted(data_keys):
+                df = data_dict[key]
+                source_name = df.attrs.get("source", f"{key}.csv")
+                st.subheader(source_name)
+                st.dataframe(df.head(10))
+
+    with tabs[1]:
+        st.header("Heptapod Inference")
+        hept = st.session_state.get("heptapod_result")
+        if hept:
+            st.subheader("Decision Card")
+            st.json(hept["decision_card"])
+            st.subheader("Aggregate Scores")
+            score_df = hept["aggregate_scores"].sort_values(ascending=False).to_frame("score")
+            st.dataframe(score_df)
+            heatmap_fig = plot_heatmap(hept["correlation_matrix"])
+            st.pyplot(heatmap_fig)
+            plt.close(heatmap_fig)
+            graph_fig = plot_graph(hept["graph_edges"])
+            st.pyplot(graph_fig)
+            plt.close(graph_fig)
+        else:
+            st.info("Run Analyze (Heptapod Mode) to view results.")
+
+    with tabs[2]:
+        st.header("Baseline Analysis")
+        base = st.session_state.get("baseline_result")
+        if base:
+            st.metric("Baseline Root Hub", base["root_hub"])
+            st.metric("Baseline Stability", f"{base['stability']:.2f}")
+            st.subheader("Delay Means")
+            st.dataframe(base["scores"].sort_values(ascending=False).to_frame("delay_mean"))
+            baseline_heatmap = plot_heatmap(base["correlation_matrix"])
+            st.pyplot(baseline_heatmap)
+            plt.close(baseline_heatmap)
+            base_graph = plot_graph(base["graph_edges"])
+            st.pyplot(base_graph)
+            plt.close(base_graph)
+        else:
+            st.info("Run Baseline to view comparison metrics.")
+
+    with tabs[3]:
+        st.header("Results Comparison")
+        hept = st.session_state.get("heptapod_result")
+        base = st.session_state.get("baseline_result")
+        if hept and base:
+            ground_truth_root = st.session_state.get("ground_truth_root")
+            if ground_truth_root:
+                accuracy_hept = 1.0 if hept["root_hub"] == ground_truth_root else 0.0
+                accuracy_base = 1.0 if base["root_hub"] == ground_truth_root else 0.0
+            else:
+                accuracy_hept = np.nan
+                accuracy_base = np.nan
+            comparison_df = pd.DataFrame(
+                {
+                    "Heptapod": [accuracy_hept, hept["stability"]],
+                    "Baseline": [accuracy_base, base["stability"]],
+                },
+                index=["Accuracy", "Stability"],
+            )
+            st.dataframe(comparison_df.style.format("{:.2f}"))
+            summary_text = (
+                f"Heptapod flags **{hept['root_hub']}** with stability {hept['stability']:.2f}, "
+                f"while the baseline points to **{base['root_hub']}**."
+            )
+            if ground_truth_root:
+                summary_text += f" Ground truth focus: `{ground_truth_root}`."
+            st.write(summary_text)
+            hept_json = json.dumps(hept["decision_card"], indent=2)
+            base_json = json.dumps({"root_hub": base["root_hub"], "stability": base["stability"]}, indent=2)
+            st.download_button("Download Heptapod Decision", hept_json, file_name="heptapod_decision.json")
+            st.download_button("Download Baseline Summary", base_json, file_name="baseline_summary.json")
+        else:
+            st.info("Run both analyses to compare results and download artifacts.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+entity,event,magnitude
+q4,idle_bias_drift,severe
+q3,frequency_drift,mod
+q5,frequency_drift,mod
+q6,frequency_drift,mild
+q1,readout_cal_shift,mild

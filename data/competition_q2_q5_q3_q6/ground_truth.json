@@ -1,0 +1,6 @@
+{
+  "root_fault": "multi_pair_competition_q2_q5_vs_q3_q6",
+  "root_entities": ["q2","q5","q3","q6"],
+  "impact_ring": ["q1","q4"],
+  "explanation": "Alternating bursts between pairs (q2,q5) and (q3,q6) due to shared control bus."
+}

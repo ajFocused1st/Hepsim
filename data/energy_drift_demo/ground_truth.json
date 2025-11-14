@@ -1,0 +1,6 @@
+{
+  "root_fault": "energy_drift_q4",
+  "root_entities": ["q4"],
+  "impact_ring": ["q3", "q5", "q6"],
+  "explanation": "Gradual idle-bias drift on q4 bleeds into neighboring couplers, raising 1Q errors."
+}

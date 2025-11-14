@@ -1,0 +1,6 @@
+hub_id,city,capacity,utilization,dwell_min,outage_flag
+H01,Riverview,1200,0.78,46,0
+H02,Brandon,900,0.82,51,0
+H03,Valrico,800,0.68,37,0
+H12,Gibsonton,1100,0.93,72,1
+H19,Lithia,700,0.74,44,0

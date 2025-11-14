@@ -1,0 +1,27 @@
+{
+  "mode": "grid_stress_2024",
+  "root_entities": [
+    "DE",
+    "FR",
+    "IT"
+  ],
+  "impact_ring": [
+    "AT",
+    "BE",
+    "CH",
+    "CZ",
+    "DK",
+    "ES",
+    "GB",
+    "GR",
+    "LU",
+    "ME",
+    "MT",
+    "NL",
+    "NO",
+    "PL",
+    "SE",
+    "SI"
+  ],
+  "description": "Highly stressed European power grid hubs in 2024 based on combined max/avg load, cross-border flows, and event density from ENTSO-E statistics."
+}

@@ -1,0 +1,36 @@
+{
+  "dataset": {
+    "type": "supply_chain",
+    "ground_truth_root": "H03",
+    "ground_truth_cluster": [
+      "H03",
+      "H01",
+      "H02",
+      "H04",
+      "H05",
+      "H06"
+    ],
+    "source_folder": "synth://H03"
+  },
+  "heptapod": {
+    "root_hub": "H03",
+    "stability": 0.9734346870032538,
+    "decision_card": {
+      "root_hub": "H03",
+      "impact_ring": [],
+      "recommended_action": "Reroute R33/R60 off H12 for 24h or add temp capacity",
+      "stability": 0.97
+    },
+    "run_params": {
+      "k": 5,
+      "seed": 42,
+      "mode": "analyze",
+      "run_id": 4,
+      "dataset": "synth://H03"
+    }
+  },
+  "baseline": {
+    "root_hub": "H03",
+    "stability": 0.5835118289718013
+  }
+}

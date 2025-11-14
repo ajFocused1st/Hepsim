@@ -1,0 +1,6 @@
+entity,event,magnitude
+q2,cx_asymmetry_alert,mod
+q5,frequency_drift,mod
+q3,drive_phase_shift,mod
+q6,drive_phase_shift,mod
+q1,readout_cal_shift,mild

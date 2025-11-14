@@ -1,0 +1,9 @@
+{
+  "synthetic_config": {
+    "hubs": 9,
+    "ring": 5,
+    "samples": 500,
+    "seed": 16,
+    "root": "H03"
+  }
+}

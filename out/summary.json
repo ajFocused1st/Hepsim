@@ -1,0 +1,60 @@
+{
+  "dataset": {
+    "type": "finance",
+    "ground_truth_root": "B07",
+    "ground_truth_cluster": [
+      "B07",
+      "B03",
+      "K02",
+      "I04",
+      "F05"
+    ],
+    "source_folder": "C:\\Users\\alega\\OneDrive\\Documents\\heptapod_env\\data\\finance_test"
+  },
+  "heptapod": {
+    "root_hub": "K02",
+    "stability": 0.9719837391611768,
+    "decision_card": {
+      "root_hub": "K02",
+      "impact_ring": [
+        "B03",
+        "I04",
+        "B07",
+        "F05",
+        "K04",
+        "F04",
+        "K03",
+        "B10",
+        "I06",
+        "K06",
+        "B09",
+        "B06",
+        "B02",
+        "F06",
+        "K01",
+        "I03",
+        "B08",
+        "I05",
+        "B11",
+        "K05",
+        "B05",
+        "F02",
+        "B12",
+        "I01"
+      ],
+      "recommended_action": "Ring-fence exposures and trim leverage around K02; hedge impact ring links.",
+      "stability": 0.97
+    },
+    "run_params": {
+      "k": 8,
+      "seed": 99,
+      "mode": "analyze",
+      "run_id": 1,
+      "dataset": "C:\\Users\\alega\\OneDrive\\Documents\\heptapod_env\\data\\finance_test"
+    }
+  },
+  "baseline": {
+    "root_hub": "K03",
+    "stability": 0.7940889316974505
+  }
+}
